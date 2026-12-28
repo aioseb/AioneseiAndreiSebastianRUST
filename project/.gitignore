@@ -1,6 +1,7 @@
 /target
 /server/
 /server_image.png
-.vscode/
+/loaded_server_icon.png
+.vscode
 .DS_Store
 .exe

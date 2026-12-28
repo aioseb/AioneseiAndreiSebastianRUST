@@ -210,6 +210,34 @@ fn login(ip: &str, port: &str, user: &str) -> std::io::Result<Connection> {
     }
 }
 
+// Handles packets sent between the Client and Server (and vice-versa)
+// For now, it only handles Keep-Alive packets
+fn play(conn: &mut Connection) -> std::io::Result<()> {
+    println!("Entered play state!");
+
+    loop {
+        let payload = read_packet(&mut conn.stream, conn.threshold)?;
+        let mut data = payload.as_slice();
+        match read_var_int(&mut data)? {
+            // Handle keep-alive packets
+            // Send back to the server the received ID
+            0x21 => {
+                let mut answer = vec![0x0F as u8];
+                answer.extend_from_slice(data);
+                send_packet(&mut conn.stream, &answer, conn.threshold)?;
+            }
+
+            // Client is disconnected by the server
+            0x1A => {
+                let reason = String::from_utf8_lossy(data);
+                return Err(Error::other(format!("kicked: {reason}")));
+            }
+            
+            _ => {}
+        }
+    }
+}
+
 // Extract minecraft server icon from its JSON status
 // and save it to the given path
 fn get_icon(status: &serde_json::Value, path: &str) -> std::io::Result<()> {
@@ -237,9 +265,9 @@ fn main() -> std::io::Result<()> {
     );
     println!("MOTD: {}", status["description"]);
 
-    let connection: Connection = login(ip, port, "hullo")?;
+    let mut connection: Connection = login(ip, port, "hullo")?;
 
-    loop {}
+    play(&mut connection)?;
 
     Ok(())
 }

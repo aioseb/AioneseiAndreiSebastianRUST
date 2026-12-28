@@ -1,0 +1,6 @@
+/target
+/server/
+/server_image.png
+.vscode/
+.DS_Store
+.exe

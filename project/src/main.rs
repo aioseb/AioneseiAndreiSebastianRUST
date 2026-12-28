@@ -1,11 +1,16 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
-use std::io::{Read, Write};
+use std::io::{Error, ErrorKind, Read, Write};
 use std::net::TcpStream;
 
 enum State {
     Status,
     Login,
+}
+
+struct Connection {
+    stream: TcpStream,
+    threshold: Option<usize>,
 }
 
 // Writes into buffer a value as VarInt
@@ -134,14 +139,22 @@ fn build_handshake(ip: &str, port: &str, state: State) -> std::io::Result<Vec<u8
     Ok(handshake)
 }
 
+// Initiates a Handshake with a Minecraft server
+// Returns TCP Connection Stream upon success
+fn handshake(ip: &str, port: &str, state: State) -> std::io::Result<TcpStream> {
+    let handshake: Vec<u8> = build_handshake(ip, port, state)?;
+
+    // Establish connection and handshake with the given Status
+    let mut stream = TcpStream::connect(format!("{ip}:{port}"))?;
+    send_packet(&mut stream, &handshake, None)?;
+
+    Ok(stream)
+}
+
 // Request status from a Minecraft Server
 // Returns a JSON with server status
 fn status_request(ip: &str, port: &str) -> std::io::Result<serde_json::Value> {
-    let handshake: Vec<u8> = build_handshake(ip, port, State::Status)?;
-
-    // Establish connection and handshake with the Status State
-    let mut stream = TcpStream::connect(format!("{ip}:{port}"))?;
-    send_packet(&mut stream, &handshake, None)?;
+    let mut stream = handshake(ip, port, State::Status)?;
 
     // Request server status
     let status_packet: Vec<u8> = vec![0x00];
@@ -155,6 +168,46 @@ fn status_request(ip: &str, port: &str) -> std::io::Result<serde_json::Value> {
     let json: serde_json::Value = serde_json::from_str(&json_string)?;
 
     Ok(json)
+}
+
+// Login to a Minecraft server with an Username
+// If succesful, returns a Connection struct
+
+// Since this client works only for "offline-mode" servers (i.e. local and cracked)
+// we may skip the Encryption Protocol and jump straight to the last few steps
+fn login(ip: &str, port: &str, user: &str) -> std::io::Result<Connection> {
+    // Treat constraints
+    if user.len() > 16 {
+        return Err(Error::new(ErrorKind::InvalidData, "Username is too long!"));
+    }
+ 
+    let mut stream = handshake(ip, port, State::Login)?;    
+
+    // Send "Login Start" packet with the player Username
+    let mut login_start_packet: Vec<u8> = vec![0x00];
+    write_string(&mut login_start_packet, &user);
+    send_packet(&mut stream, &login_start_packet, None)?;
+    
+    // Receive (optional) "Set Compression" packet from server
+    let mut threshold = None;
+    
+    // Handle incoming packets
+    loop {
+        let payload = read_packet(&mut stream, threshold)?;
+        let mut data = payload.as_slice();
+        match read_var_int(&mut data)? {
+            0x03 => {
+                let value = read_var_int(&mut data)? as i32;
+                threshold = usize::try_from(value).ok(); // negative = off
+            }
+            0x02 => return Ok(Connection { stream, threshold }),
+            0x00 => {
+                let reason = String::from_utf8_lossy(data);
+                return Err(Error::other(format!("kicked: {reason}")));
+            }
+            id => return Err(Error::other(format!("unexpected packet {id:#04x}"))),
+        }
+    }
 }
 
 // Extract minecraft server icon from its JSON status
@@ -183,6 +236,10 @@ fn main() -> std::io::Result<()> {
         status["players"]["online"], status["players"]["max"]
     );
     println!("MOTD: {}", status["description"]);
+
+    let connection: Connection = login(ip, port, "hullo")?;
+
+    loop {}
 
     Ok(())
 }

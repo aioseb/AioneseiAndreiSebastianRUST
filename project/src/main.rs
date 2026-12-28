@@ -1,4 +1,5 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
+use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
@@ -48,29 +49,70 @@ fn read_bytes(stream: &mut impl Read, len: usize) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-// Reads packet data into a Vec<u8> (without packet ID)
-fn read_packet_data(stream: &mut impl Read) -> std::io::Result<Vec<u8>> {
-    // Read response
-    let res_len: u32 = read_var_int(&mut *stream)?;
-    let binding = read_bytes(&mut *stream, res_len as usize)?;
-    let mut res_payload: &[u8] = &binding.as_slice();
+// Read payload from a packet
+fn read_packet(stream: &mut impl Read, threshold: Option<usize>) -> std::io::Result<Vec<u8>> {
+    let len: u32 = read_var_int(&mut *stream)?;
+    let frame: Vec<u8> = read_bytes(&mut *stream, len as usize)?;
 
-    // Skip packet ID
-    read_var_int(&mut res_payload)?;
+    // Data is already considered uncompressed
+    // (uncompressed len is already missing)
+    if threshold.is_none() {
+        return Ok(frame);   
+    }
 
-    let payload_len = read_var_int(&mut res_payload)?;
-    let payload_bytes = read_bytes(&mut res_payload, payload_len as usize)?;
+    // Check uncompressed data length (if it is 0, then it is already uncompressed)
+    let mut data = frame.as_slice();
+    if read_var_int(&mut data)? == 0 {
+        return Ok(data.to_vec());
+    }
+
+    // If compression is set, both the packet ID and data are both compressed
+    let mut payload = Vec::new();
+    ZlibDecoder::new(data).read_to_end(&mut payload)?;
+    Ok(payload)
+}
+
+// Sends a packet over the given stream
+fn send_packet(stream: &mut impl Write, payload: &Vec<u8>, threshold: Option<usize>) -> std::io::Result<()> {
+    let mut frame: Vec<u8> = Vec::new();
+
+    match threshold {
+        None => frame.extend(payload),  // Send uncompressed
+        Some(t) if payload.len() < t => {   
+            write_var_int(&mut frame, 0);
+            frame.extend(payload);  // Bellow threshold; send uncompressed
+        }
+        Some(_) => {
+            write_var_int(&mut frame, payload.len() as u32);
+            let mut encoder = ZlibEncoder::new(frame, Compression::default());
+            encoder.write_all(payload)?;
+            frame = encoder.finish()?;  // Send compressed
+        }
+    }
+
+    let packet: Vec<u8> = build_packet(frame);
+    stream.write_all(&packet)?;
+
+    Ok(())
+}
+
+// Reads payload data into a Vec<u8>
+fn read_payload_data(payload: &Vec<u8>) -> std::io::Result<Vec<u8>> {
+    let mut temp_payload:&[u8] = payload.as_slice();
+    read_var_int(&mut temp_payload)?;  // Skip packet ID
+    let payload_len = read_var_int(&mut temp_payload)?;
+    let payload_bytes = read_bytes(&mut temp_payload, payload_len as usize)?;
 
     Ok(payload_bytes)
 }
 
 // Build a packet to be sent over TCP (it is just prefixed with its length)
-fn build_packet(payload: Vec<u8>) -> std::io::Result<Vec<u8>> {
+fn build_packet(payload: Vec<u8>) -> Vec<u8> {
     let mut packet: Vec<u8> = Vec::new();
     write_var_int(&mut packet, payload.len() as u32);
     packet.extend(payload);
 
-    Ok(packet)
+    packet
 }
 
 // Builds Handshake buffer with given intent (Status, Login)
@@ -96,16 +138,20 @@ fn build_handshake(ip: &str, port: &str, state: State) -> std::io::Result<Vec<u8
 // Returns a JSON with server status
 fn status_request(ip: &str, port: &str) -> std::io::Result<serde_json::Value> {
     let handshake: Vec<u8> = build_handshake(ip, port, State::Status)?;
-    let packet: Vec<u8> = build_packet(handshake)?;
 
-    // Establish connection and request Status
+    // Establish connection and handshake with the Status State
     let mut stream = TcpStream::connect(format!("{ip}:{port}"))?;
-    stream.write_all(&packet)?;
-    stream.write_all(&[0x01, 0x00])?;
+    send_packet(&mut stream, &handshake, None)?;
+
+    // Request server status
+    let status_packet: Vec<u8> = vec![0x00];
+    send_packet(&mut stream, &status_packet, None)?;
+    let response_payload: Vec<u8> = read_packet(&mut stream, None)?;
+    let response_data: Vec<u8> = read_payload_data(&response_payload)?;
 
     // Read response
     let json_string: String =
-        String::from_utf8(read_packet_data(&mut stream)?).map_err(std::io::Error::other)?;
+        String::from_utf8(response_data).map_err(std::io::Error::other)?;
     let json: serde_json::Value = serde_json::from_str(&json_string)?;
 
     Ok(json)

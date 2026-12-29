@@ -1,5 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+use serde_json::{Value, Map};
 use std::io::{Error, ErrorKind, Read, Write};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -259,6 +260,7 @@ async fn handle_packet(
     threshold: Option<usize>,
 ) -> std::io::Result<()> {
     let mut data = payload.as_slice();
+
     match read_var_int(&mut data)? {
         // Handle keep-alive packets
         // Send back to the server the received ID
@@ -274,13 +276,49 @@ async fn handle_packet(
             return Err(Error::other(format!("kicked: {reason}")));
         }
 
+        // Client receives and prints chat data from server
+        0x0F => {
+            let chat = read_string(&mut data)?;
+            print_chat(&serde_json::from_str(chat.as_str())?);
+            println!();
+        }
+
         _ => {}
     }
 
     Ok(())
 }
 
-// Handles chat input
+// Prints out chat recursively received as a JSON
+fn print_chat(chat: &serde_json::Value) {
+    match chat {
+        Value::String(str) => print!("{str}"),
+        Value::Array(values) => values.iter().for_each(print_chat),
+        Value::Object(map) => {
+            if let Some(text) = map.get("text").and_then(Value::as_str){
+                // Found chat text; print it
+                print!("{text}");
+            }
+            if let Some(translation) = map.get("translate").and_then(Value::as_str) {
+                print!("[{translation}]");
+                if let Some(args) = map.get("with").and_then(Value::as_array) {
+                    for arg in args {
+                        print!(" ");
+                        print_chat(arg);
+                    }
+                }
+            }
+            if let Some(extra) = map.get("extra") {
+                // Text may be in the "extra" : values object
+                print_chat(extra);
+            }
+        },
+        // Ignore the rest of Value types
+        _ => {}
+    }
+}
+
+// Handles chat input from CLI
 async fn handle_chat() -> std::io::Result<()> {
     Ok(())
 }
@@ -314,7 +352,7 @@ async fn play(conn: Connection) -> std::io::Result<()> {
             },
 
             chat = handle_chat() => {
-                println!("I just wrote something")
+                // println!("I just wrote something")
             },
         }
     }
@@ -346,9 +384,11 @@ async fn main() -> std::io::Result<()> {
         "Players: {}/{}",
         status["players"]["online"], status["players"]["max"]
     );
+
+    //print_chat(&status);
     println!("MOTD: {}", status["description"]);
 
-    let connection: Connection = login(ip, port, "absagsfds").await?;
+    let connection: Connection = login(ip, port, "absafds").await?;
 
     play(connection).await?;
 

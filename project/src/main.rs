@@ -1,7 +1,10 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use std::io::{Error, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::sync::mpsc;
 
 enum State {
     Status,
@@ -47,6 +50,33 @@ fn read_var_int(stream: &mut impl Read) -> std::io::Result<u32> {
     Err(std::io::ErrorKind::InvalidData.into())
 }
 
+// Reads a VarInt asynchronously
+async fn read_var_int_async(stream: &mut (impl AsyncReadExt + Unpin)) -> std::io::Result<u32> {
+    let mut v: u32 = 0;
+
+    for pos in (0..32).step_by(7) {
+        let mut b: [u8; 1] = [0u8];
+        stream.read_exact(&mut b).await?;
+
+        v = v | (((b[0] & 0x7F) as u32) << pos);
+
+        if (b[0] & 0x80) == 0 {
+            return Ok(v);
+        }
+    }
+
+    Err(std::io::ErrorKind::InvalidData.into())
+}
+
+// Reads String from a slice
+fn read_string(stream: &mut impl Read) -> std::io::Result<String> {
+    let len = read_var_int(stream)? as usize;
+    let mut text: Vec<u8> = vec![0u8; len];
+    stream.read_exact(&mut text)?;
+
+    String::from_utf8(text).map_err(std::io::Error::other)
+}
+
 // Reads a buffer of size 'len' from a Read
 fn read_bytes(stream: &mut impl Read, len: usize) -> std::io::Result<Vec<u8>> {
     let mut bytes = vec![0u8; len];
@@ -55,14 +85,18 @@ fn read_bytes(stream: &mut impl Read, len: usize) -> std::io::Result<Vec<u8>> {
 }
 
 // Read payload from a packet
-fn read_packet(stream: &mut impl Read, threshold: Option<usize>) -> std::io::Result<Vec<u8>> {
-    let len: u32 = read_var_int(&mut *stream)?;
-    let frame: Vec<u8> = read_bytes(&mut *stream, len as usize)?;
+async fn read_packet(
+    stream: &mut (impl AsyncReadExt + Unpin),
+    threshold: Option<usize>,
+) -> std::io::Result<Vec<u8>> {
+    let len: usize = read_var_int_async(stream).await? as usize;
+    let mut frame: Vec<u8> = vec![0u8; len];
+    stream.read_exact(&mut frame).await?;
 
     // Data is already considered uncompressed
     // (uncompressed len is already missing)
     if threshold.is_none() {
-        return Ok(frame);   
+        return Ok(frame);
     }
 
     // Check uncompressed data length (if it is 0, then it is already uncompressed)
@@ -78,33 +112,37 @@ fn read_packet(stream: &mut impl Read, threshold: Option<usize>) -> std::io::Res
 }
 
 // Sends a packet over the given stream
-fn send_packet(stream: &mut impl Write, payload: &Vec<u8>, threshold: Option<usize>) -> std::io::Result<()> {
+async fn send_packet(
+    stream: &mut (impl AsyncWriteExt + Unpin),
+    payload: &Vec<u8>,
+    threshold: Option<usize>,
+) -> std::io::Result<()> {
     let mut frame: Vec<u8> = Vec::new();
 
     match threshold {
-        None => frame.extend(payload),  // Send uncompressed
-        Some(t) if payload.len() < t => {   
+        None => frame.extend(payload), // Send uncompressed
+        Some(t) if payload.len() < t => {
             write_var_int(&mut frame, 0);
-            frame.extend(payload);  // Bellow threshold; send uncompressed
+            frame.extend(payload); // Bellow threshold; send uncompressed
         }
         Some(_) => {
             write_var_int(&mut frame, payload.len() as u32);
             let mut encoder = ZlibEncoder::new(frame, Compression::default());
             encoder.write_all(payload)?;
-            frame = encoder.finish()?;  // Send compressed
+            frame = encoder.finish()?; // Send compressed
         }
     }
 
     let packet: Vec<u8> = build_packet(frame);
-    stream.write_all(&packet)?;
+    stream.write_all(&packet).await?;
 
     Ok(())
 }
 
 // Reads payload data into a Vec<u8>
 fn read_payload_data(payload: &Vec<u8>) -> std::io::Result<Vec<u8>> {
-    let mut temp_payload:&[u8] = payload.as_slice();
-    read_var_int(&mut temp_payload)?;  // Skip packet ID
+    let mut temp_payload: &[u8] = payload.as_slice();
+    read_var_int(&mut temp_payload)?; // Skip packet ID
     let payload_len = read_var_int(&mut temp_payload)?;
     let payload_bytes = read_bytes(&mut temp_payload, payload_len as usize)?;
 
@@ -141,30 +179,29 @@ fn build_handshake(ip: &str, port: &str, state: State) -> std::io::Result<Vec<u8
 
 // Initiates a Handshake with a Minecraft server
 // Returns TCP Connection Stream upon success
-fn handshake(ip: &str, port: &str, state: State) -> std::io::Result<TcpStream> {
+async fn handshake(ip: &str, port: &str, state: State) -> std::io::Result<TcpStream> {
     let handshake: Vec<u8> = build_handshake(ip, port, state)?;
 
     // Establish connection and handshake with the given Status
-    let mut stream = TcpStream::connect(format!("{ip}:{port}"))?;
-    send_packet(&mut stream, &handshake, None)?;
+    let mut stream = TcpStream::connect(format!("{ip}:{port}")).await?;
+    send_packet(&mut stream, &handshake, None).await?;
 
     Ok(stream)
 }
 
 // Request status from a Minecraft Server
 // Returns a JSON with server status
-fn status_request(ip: &str, port: &str) -> std::io::Result<serde_json::Value> {
-    let mut stream = handshake(ip, port, State::Status)?;
+async fn status_request(ip: &str, port: &str) -> std::io::Result<serde_json::Value> {
+    let mut stream = handshake(ip, port, State::Status).await?;
 
     // Request server status
     let status_packet: Vec<u8> = vec![0x00];
-    send_packet(&mut stream, &status_packet, None)?;
-    let response_payload: Vec<u8> = read_packet(&mut stream, None)?;
+    send_packet(&mut stream, &status_packet, None).await?;
+    let response_payload: Vec<u8> = read_packet(&mut stream, None).await?;
     let response_data: Vec<u8> = read_payload_data(&response_payload)?;
 
     // Read response
-    let json_string: String =
-        String::from_utf8(response_data).map_err(std::io::Error::other)?;
+    let json_string: String = String::from_utf8(response_data).map_err(std::io::Error::other)?;
     let json: serde_json::Value = serde_json::from_str(&json_string)?;
 
     Ok(json)
@@ -175,25 +212,25 @@ fn status_request(ip: &str, port: &str) -> std::io::Result<serde_json::Value> {
 
 // Since this client works only for "offline-mode" servers (i.e. local and cracked)
 // we may skip the Encryption Protocol and jump straight to the last few steps
-fn login(ip: &str, port: &str, user: &str) -> std::io::Result<Connection> {
+async fn login(ip: &str, port: &str, user: &str) -> std::io::Result<Connection> {
     // Treat constraints
     if user.len() > 16 {
         return Err(Error::new(ErrorKind::InvalidData, "Username is too long!"));
     }
- 
-    let mut stream = handshake(ip, port, State::Login)?;    
+
+    let mut stream = handshake(ip, port, State::Login).await?;
 
     // Send "Login Start" packet with the player Username
     let mut login_start_packet: Vec<u8> = vec![0x00];
     write_string(&mut login_start_packet, &user);
-    send_packet(&mut stream, &login_start_packet, None)?;
-    
+    send_packet(&mut stream, &login_start_packet, None).await?;
+
     // Receive (optional) "Set Compression" packet from server
     let mut threshold = None;
-    
+
     // Handle incoming packets
     loop {
-        let payload = read_packet(&mut stream, threshold)?;
+        let payload = read_packet(&mut stream, threshold).await?;
         let mut data = payload.as_slice();
         match read_var_int(&mut data)? {
             0x03 => {
@@ -201,6 +238,11 @@ fn login(ip: &str, port: &str, user: &str) -> std::io::Result<Connection> {
                 threshold = usize::try_from(value).ok(); // negative = off
             }
             0x02 => return Ok(Connection { stream, threshold }),
+            0x01 => {
+                return Err(Error::other(
+                    "Online Mode / Cracked Accounts are not supported!",
+                ));
+            }
             0x00 => {
                 let reason = String::from_utf8_lossy(data);
                 return Err(Error::other(format!("kicked: {reason}")));
@@ -210,30 +252,70 @@ fn login(ip: &str, port: &str, user: &str) -> std::io::Result<Connection> {
     }
 }
 
-// Handles packets sent between the Client and Server (and vice-versa)
-// For now, it only handles Keep-Alive packets
-fn play(conn: &mut Connection) -> std::io::Result<()> {
+// Handles received packet and sends answer through a channel
+async fn handle_packet(
+    payload: Vec<u8>,
+    wr: &mut OwnedWriteHalf,
+    threshold: Option<usize>,
+) -> std::io::Result<()> {
+    let mut data = payload.as_slice();
+    match read_var_int(&mut data)? {
+        // Handle keep-alive packets
+        // Send back to the server the received ID
+        0x21 => {
+            let mut answer = vec![0x0F as u8];
+            answer.extend_from_slice(data);
+            send_packet(wr, &answer, threshold).await?;
+        }
+
+        // Client is disconnected by the server
+        0x1A => {
+            let reason = read_string(&mut data)?;
+            return Err(Error::other(format!("kicked: {reason}")));
+        }
+
+        _ => {}
+    }
+
+    Ok(())
+}
+
+// Handles chat input
+async fn handle_chat() -> std::io::Result<()> {
+    Ok(())
+}
+
+// Handles Play State between the client and the server asynchronously
+async fn play(conn: Connection) -> std::io::Result<()> {
     println!("Entered play state!");
 
-    loop {
-        let payload = read_packet(&mut conn.stream, conn.threshold)?;
-        let mut data = payload.as_slice();
-        match read_var_int(&mut data)? {
-            // Handle keep-alive packets
-            // Send back to the server the received ID
-            0x21 => {
-                let mut answer = vec![0x0F as u8];
-                answer.extend_from_slice(data);
-                send_packet(&mut conn.stream, &answer, conn.threshold)?;
-            }
+    let Connection { stream, threshold } = conn;
+    let (mut rd, mut wr) = stream.into_split();
+    let (tx, mut rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(64);
 
-            // Client is disconnected by the server
-            0x1A => {
-                let reason = String::from_utf8_lossy(data);
-                return Err(Error::other(format!("kicked: {reason}")));
+    // Create another Task that receives packets from the server (so it is cancel-safe)
+    tokio::spawn(async move {
+        loop {
+            let packet = read_packet(&mut rd, threshold).await;
+            let failed = packet.is_err();
+
+            if tx.send(packet).await.is_err() || failed {
+                break;
             }
-            
-            _ => {}
+        }
+    });
+
+    // Handle received packets and keyboard input
+    loop {
+        tokio::select! {
+            packet = rx.recv() => match packet {
+                Some(p) => handle_packet(p?, &mut wr, threshold).await?,
+                None => return Ok(()),
+            },
+
+            chat = handle_chat() => {
+                println!("I just wrote something")
+            },
         }
     }
 }
@@ -250,10 +332,11 @@ fn get_icon(status: &serde_json::Value, path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn main() -> std::io::Result<()> {
-    let ip = "127.0.0.1";
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let ip = "mc.gamster.org";
     let port = "25565";
-    let status = status_request(ip, port)?;
+    let status = status_request(ip, port).await?;
 
     let img_path = "loaded_server_icon.png";
     get_icon(&status, img_path)?;
@@ -265,9 +348,9 @@ fn main() -> std::io::Result<()> {
     );
     println!("MOTD: {}", status["description"]);
 
-    let mut connection: Connection = login(ip, port, "hullo")?;
+    let connection: Connection = login(ip, port, "absagsfds").await?;
 
-    play(&mut connection)?;
+    play(connection).await?;
 
     Ok(())
 }

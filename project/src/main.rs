@@ -1,6 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
-use serde_json::{Value, Map};
+use rustyline_async::{Readline, ReadlineEvent, SharedWriter};
+use serde_json::Value;
 use std::io::{Error, ErrorKind, Read, Write};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -253,11 +254,12 @@ async fn login(ip: &str, port: &str, user: &str) -> std::io::Result<Connection> 
     }
 }
 
-// Handles received packet and sends answer through a channel
+// Handles clientbound packets
 async fn handle_packet(
     payload: Vec<u8>,
     wr: &mut OwnedWriteHalf,
     threshold: Option<usize>,
+    sw: &mut SharedWriter,
 ) -> std::io::Result<()> {
     let mut data = payload.as_slice();
 
@@ -276,11 +278,13 @@ async fn handle_packet(
             return Err(Error::other(format!("kicked: {reason}")));
         }
 
-        // Client receives and prints chat data from server
+        // Client receives and prints chat from server
         0x0F => {
             let chat = read_string(&mut data)?;
-            print_chat(&serde_json::from_str(chat.as_str())?);
-            println!();
+            let mut out: String = String::new();
+            render_chat(&serde_json::from_str(chat.as_str())?, &mut out);
+            out.push('\n');
+            sw.write_all(out.as_bytes())?;
         }
 
         _ => {}
@@ -289,38 +293,37 @@ async fn handle_packet(
     Ok(())
 }
 
-// Prints out chat recursively received as a JSON
-fn print_chat(chat: &serde_json::Value) {
+// Renders chat recursively received as a JSON
+fn render_chat(chat: &Value, out: &mut String) {
     match chat {
-        Value::String(str) => print!("{str}"),
-        Value::Array(values) => values.iter().for_each(print_chat),
+        Value::String(str) => out.push_str(str),
+        Value::Array(values) => {
+            for value in values {
+                render_chat(value, out);
+            }
+        }
         Value::Object(map) => {
-            if let Some(text) = map.get("text").and_then(Value::as_str){
-                // Found chat text; print it
-                print!("{text}");
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                // Found chat text; add it
+                out.push_str(text);
             }
             if let Some(translation) = map.get("translate").and_then(Value::as_str) {
                 print!("[{translation}]");
                 if let Some(args) = map.get("with").and_then(Value::as_array) {
                     for arg in args {
-                        print!(" ");
-                        print_chat(arg);
+                        out.push(' ');
+                        render_chat(arg, out);
                     }
                 }
             }
             if let Some(extra) = map.get("extra") {
                 // Text may be in the "extra" : values object
-                print_chat(extra);
+                render_chat(extra, out);
             }
-        },
+        }
         // Ignore the rest of Value types
         _ => {}
     }
-}
-
-// Handles chat input from CLI
-async fn handle_chat() -> std::io::Result<()> {
-    Ok(())
 }
 
 // Handles Play State between the client and the server asynchronously
@@ -330,6 +333,9 @@ async fn play(conn: Connection) -> std::io::Result<()> {
     let Connection { stream, threshold } = conn;
     let (mut rd, mut wr) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(64);
+
+    let (mut rl, mut sw) = Readline::new(String::from(">> ")).map_err(std::io::Error::other)?;
+    rl.should_print_line_on(false, true);
 
     // Create another Task that receives packets from the server (so it is cancel-safe)
     tokio::spawn(async move {
@@ -343,19 +349,27 @@ async fn play(conn: Connection) -> std::io::Result<()> {
         }
     });
 
-    // Handle received packets and keyboard input
+    // Handle received packets and serverbound chat message input
     loop {
         tokio::select! {
             packet = rx.recv() => match packet {
-                Some(p) => handle_packet(p?, &mut wr, threshold).await?,
+                Some(p) => handle_packet(p?, &mut wr, threshold, &mut sw).await?,
                 None => return Ok(()),
             },
-
-            chat = handle_chat() => {
-                // println!("I just wrote something")
-            },
+            event = rl.readline() => match event {
+                Ok(ReadlineEvent::Line(line)) => {
+                    let mut payload: Vec<u8> = vec![0x03];
+                    write_string(&mut payload, line.as_str());
+                    send_packet(&mut wr, &payload, threshold).await?;
+                }
+                _ => break, // Eof, Interrupt (Ctrl + C) or error
+            }
         }
     }
+
+    drop(rl);
+    println!("Exited play state!");
+    Ok(())
 }
 
 // Extract minecraft server icon from its JSON status

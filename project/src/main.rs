@@ -435,9 +435,17 @@ fn fill(mut t: &str, args: &[String], style: &Value, out: &mut String) {
         if let Some(rest) = after.strip_prefix('s') {
             (index, t) = (next, rest);
             next += 1;
-        } else if let Some((Ok(n), rest)) = after.split_once("$s").map(|(n, r)| (n.parse::<usize>(), r)) {
+        } 
+        else if let Some((Ok(n), rest)) = after.split_once("$s").map(|(n, r)| (n.parse::<usize>(), r)) {
             (index, t) = (n.saturating_sub(1), rest);
-        } else {
+        
+        } 
+        else if let Some(rest) = after.strip_prefix('%') {
+            push_styled("%", style, out);
+            t = rest;
+            continue;   // no argument for %%
+        }
+        else {
             push_styled("%", style, out);
             t = after;
             continue;
@@ -501,8 +509,8 @@ fn render(value: &Value, parent: &Value, out: &mut String) {
                 }
 
                 // Translate given key; otherwise print the key explicitly
-                match v.get(key) {
-                    Some(t) => fill(&t.to_string().trim_matches('\"'), &args, &style, out),
+                match v.get(key).and_then(Value::as_str) {
+                    Some(t) => fill(t, &args, &style, out),
                     None => {
                         push_styled(&format!("[{key}] "), &style, out);
                         out.push_str(&args.join(" "));
@@ -578,17 +586,22 @@ async fn play(
                     [] => {}
                     ["#list"] => {
                         let names: Vec<&str> = players.values().map(String::as_str).collect();
-                        writeln!(sw, "Online ({}): {}", names.len(), names.join(", "))?;
+                        writeln!(sw, "[Local] Players Online ({}): {}", names.len(), names.join(", "))?;
                     }
                     ["#status", rest @ ..] => show_status(rest.first().copied().unwrap_or(""), sw).await?,
                     ["#disconnect"] => break,
                     ["#quit"] => { quit = true; break }
-                    [cmd, ..] if cmd.starts_with('#') => writeln!(sw, "unknown command: {cmd}")?,
+                    [cmd, ..] if cmd.starts_with('#') => writeln!(sw, "\x1b[91;1mUnknown command: {cmd}\x1b[0m")?,
                     // For things that are not commands, send them as chat messages
                     _ => {
-                        let mut payload = vec![0x03];
-                        write_string(&mut payload, &line);
-                        send_packet(&mut wr, &payload, threshold).await?;
+                        if line.chars().count() > 256 {
+                            writeln!(sw, "\x1b[91;1mMessage is too long!\x1b[0m")?
+                        }
+                        else {
+                            let mut payload = vec![0x03];
+                            write_string(&mut payload, &line);
+                            send_packet(&mut wr, &payload, threshold).await?;
+                        }
                     }
                 }
             }
@@ -677,9 +690,12 @@ async fn show_status(addr: &str, sw: &mut SharedWriter) -> std::io::Result<()> {
     match tokio::time::timeout(Duration::from_secs(5), status_request(ip, port)).await {
         Ok(Ok(status)) => {
             let img_path = "loaded_server_icon.png";
-            get_icon(&status, img_path)?;
 
-            writeln!(sw, "Version: {}", status["version"]["name"])?;
+            if let Err(e) = get_icon(&status, img_path) {
+                writeln!(sw, "\x1b[91mCould not save icon: {e}\x1b[0m")?;
+            }
+
+            writeln!(sw, "Version: {}", status["version"]["name"].as_str().unwrap_or("Unknown"))?;
             writeln!(
                 sw,
                 "Players: {}/{}",
@@ -706,11 +722,11 @@ async fn main() -> std::io::Result<()> {
     writeln!(sw, " \x1b[93;1m* \x1b[38;2;127;255;0m--< Welcome to mclient! >-- \x1b[93m* \x1b[0m ")?;
     writeln!(
         sw,
-        "\x1b[93;1m#status \x1b[96m<host>\x1b[0m : outputs server status and loads its icon as 'loaded_server_icon.png')"
+        "\x1b[93;1m#status \x1b[96m[host]\x1b[0m : outputs server status and loads its icon as 'loaded_server_icon.png'"
     )?;
     writeln!(
         sw,
-        "\x1b[93;1m#connect \x1b[96m<user> <host>\x1b[0m : connect to a Minecraft server as 'user'"
+        "\x1b[93;1m#connect \x1b[96m<user> [host]\x1b[0m : connect to a Minecraft server as 'user'"
     )?;
     writeln!(
         sw,
@@ -718,9 +734,10 @@ async fn main() -> std::io::Result<()> {
     )?;
     writeln!(sw, "\x1b[93;1m#disconnect\x1b[0m : disconnect from the server")?;
     writeln!(sw, "\x1b[93;1m#quit\x1b[0m : exits the client")?;
-    writeln!(sw, "\x1b[96;1m<host>\x1b[0m : <ip_addr>:<port>")?;
+    writeln!(sw, "\x1b[96;1m[host]\x1b[0m : <ip_addr>:<port> (default is 127.0.0.1:25565)")?;
     writeln!(sw, "\x1b[96;1m<user>\x1b[0m : <player_name>")?;
 
+    // Chat begin
     while let Ok(ReadlineEvent::Line(line)) = rl.readline().await {
         match line.split_whitespace().collect::<Vec<_>>().as_slice() {
             [] => {}
@@ -729,20 +746,24 @@ async fn main() -> std::io::Result<()> {
             }
             ["#connect", user, rest @ ..] => {
                 let addr = rest.first().copied().unwrap_or("");
-                writeln!(sw, "\x1b[94mConnecting as \x1b[96;1m{user}\x1b[0;94m to {addr} ...\x1b[0m")?;
-                match login(addr, user).await {
-                    Ok(conn) => {
-                        writeln!(sw, "\x1b[92mConnected as \x1b[96;1m{user}\x1b[0;92m to {addr}!\x1b[0m")?;
+                let (ip, port) = address(addr);
+                writeln!(sw, "\x1b[94mConnecting as \x1b[96;1m{user}\x1b[0;94m to {ip}:{port} ...\x1b[0m")?;
+
+                match tokio::time::timeout(Duration::from_secs(10), login(addr, user)).await {
+                    Ok(Ok(conn)) => {
+                        writeln!(sw, "\x1b[92mConnected as \x1b[96;1m{user}\x1b[0;92m to {ip}:{port}!\x1b[0m")?;
                         match play(conn, &mut rl, &mut sw).await {
                             Ok(true) => break,
                             Ok(false) => writeln!(sw, "\x1b[91;1mDisconnected\x1b[0m")?,
-                            Err(e) => writeln!(sw, "\x1b[91;mDisconnected: {e}\x1b[0m")?,
-                    }},
-                    Err(e) => writeln!(sw, "connection failed {e}")?,
+                            Err(e) => writeln!(sw, "\x1b[91;1mDisconnected: {e}\x1b[0m")?,
+                        }
+                    }
+                    Ok(Err(e)) => writeln!(sw, "\x1b[91;1mConnection failed: {e}\x1b[0m")?,
+                    Err(_) => writeln!(sw, "\x1b[91;1mConnection timed out\x1b[0m")?,
                 }
             }
             ["#quit"] => break,
-            _ => writeln!(sw, "Not connected or wrong command")?,
+            _ => writeln!(sw, "\x1b[0;91;1mNot connected or wrong command\x1b[0m")?,
         }
     }
 

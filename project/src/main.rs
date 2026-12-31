@@ -2,8 +2,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use rustyline_async::{Readline, ReadlineEvent, SharedWriter};
 use serde_json::{Value, json};
-use std::io::{Error, ErrorKind, Read, Write};
 use std::collections::HashMap;
+use std::io::{Error, ErrorKind, Read, Write};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedWriteHalf;
@@ -224,12 +225,13 @@ async fn status_request(ip: &str, port: &str) -> std::io::Result<serde_json::Val
 
 // Since this client works only for "offline-mode" servers (i.e. local and cracked)
 // we may skip the Encryption Protocol and jump straight to the last few steps
-async fn login(ip: &str, port: &str, user: &str) -> std::io::Result<Connection> {
+async fn login(addr: &str, user: &str) -> std::io::Result<Connection> {
     // Treat constraints
     if user.len() > 16 {
         return Err(Error::new(ErrorKind::InvalidData, "Username is too long!"));
     }
 
+    let (ip, port) = address(addr);
     let mut stream = handshake(ip, port, State::Login).await?;
 
     // Send "Login Start" packet with the player Username
@@ -270,7 +272,7 @@ async fn handle_packet(
     wr: &mut OwnedWriteHalf,
     threshold: Option<usize>,
     sw: &mut SharedWriter,
-    players: &mut HashMap<[u8; 16], String>,        
+    players: &mut HashMap<[u8; 16], String>,
 ) -> std::io::Result<()> {
     let mut data = payload.as_slice();
 
@@ -492,20 +494,19 @@ fn push_styled(text: &str, style: &Value, out: &mut String) {
 }
 
 // Handles Play State between the client and the server asynchronously
-async fn play(conn: Connection) -> std::io::Result<()> {
-    println!("Entered play state!");
-
+async fn play(
+    conn: Connection,
+    rl: &mut Readline,
+    sw: &mut SharedWriter,
+) -> std::io::Result<bool> {
     let Connection { stream, threshold } = conn;
     let (mut rd, mut wr) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(64);
-
-    let (mut rl, mut sw) = Readline::new(String::from(">> ")).map_err(std::io::Error::other)?;
-    rl.should_print_line_on(false, true);
-
     let mut players = HashMap::<[u8; 16], String>::new();
+    let mut quit = false;
 
     // Create another Task that receives packets from the server (so it is cancel-safe)
-    tokio::spawn(async move {
+    let reader = tokio::spawn(async move {
         loop {
             let packet = read_packet(&mut rd, threshold).await;
             let failed = packet.is_err();
@@ -516,77 +517,84 @@ async fn play(conn: Connection) -> std::io::Result<()> {
         }
     });
 
+    writeln!(sw, "Entered play state!")?;
+
     // Handle received packets and serverbound chat message input
     loop {
         tokio::select! {
             packet = rx.recv() => match packet {
-                Some(p) => handle_packet(p?, &mut wr, threshold, &mut sw, &mut players).await?,
-                None => return Ok(()),
+                Some(p) => handle_packet(p?, &mut wr, threshold, sw, &mut players).await?,
+                None => break,
             },
-            event = rl.readline() => match event {
-                Ok(ReadlineEvent::Line(line)) => {
-                    // First check for a recognized command
-                    // If it is not a command, then type the message out as-is in the chat
-                    match line.as_str() {
-                        "#list" => {
-                            let names: Vec<&str> = players.values().map(String::as_str).collect();
-                            writeln!(sw, "Online ({}): {}", names.len(), names.join(", "))?;
-                        }
-                        _ => {
-                            let mut payload: Vec<u8> = vec![0x03];
-                            write_string(&mut payload, line.as_str());
-                            send_packet(&mut wr, &payload, threshold).await?;
-                        }
+            event = rl.readline() => {
+                let Ok(ReadlineEvent::Line(line)) = event else { quit = true; break };
+                match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    [] => {}
+                    ["#list"] => {
+                        let names: Vec<&str> = players.values().map(String::as_str).collect();
+                        writeln!(sw, "Online ({}): {}", names.len(), names.join(", "))?;
+                    }
+                    ["#status", rest @ ..] => show_status(rest.first().copied().unwrap_or(""), sw).await?,
+                    ["#disconnect"] => break,
+                    ["#quit"] => { quit = true; break }
+                    [cmd, ..] if cmd.starts_with('#') => writeln!(sw, "unknown command: {cmd}")?,
+                    // For things that are not commands, send them as chat messages
+                    _ => {
+                        let mut payload = vec![0x03];
+                        write_string(&mut payload, &line);
+                        send_packet(&mut wr, &payload, threshold).await?;
                     }
                 }
-                _ => break, // Eof, Interrupt (Ctrl + C) or error
             }
         }
     }
 
-    drop(rl);
-    println!("Exited play state!");
-    Ok(())
+    writeln!(sw, "Exited play state!")?;
+    reader.abort();
+    Ok(quit)
 }
 
 // Adds/Removes currently online players from a list
-fn handle_player_info(mut data: &[u8], players: &mut HashMap<[u8; 16], String>) -> std::io::Result<()> {
+fn handle_player_info(
+    mut data: &[u8],
+    players: &mut HashMap<[u8; 16], String>,
+) -> std::io::Result<()> {
     let action = read_var_int(&mut data)?;
     let player_count = read_var_int(&mut data)?;
 
     for _ in 0..player_count {
         let mut uuid = [0u8; 16];
-        Read::read_exact(&mut data, &mut uuid)?;    // UUID
+        Read::read_exact(&mut data, &mut uuid)?; // UUID
 
         match action {
             // Add players
             0 => {
-                let player_name = read_string(&mut data)?;  // Name
+                let player_name = read_string(&mut data)?; // Name
 
-                let prop_count = read_var_int(&mut data)?;  // Number of properties (Skin)  
+                let prop_count = read_var_int(&mut data)?; // Number of properties (Skin)  
                 for _ in 0..prop_count {
-                    read_string(&mut data)?;    // Name
-                    read_string(&mut data)?;    // Value
+                    read_string(&mut data)?; // Name
+                    read_string(&mut data)?; // Value
 
                     if read_bytes(&mut data, 1)? == [0x01] {
-                        read_string(&mut data)?;    // Signature (read if Is Signed is true)
+                        read_string(&mut data)?; // Signature (read if Is Signed is true)
                     }
                 }
 
-                read_var_int(&mut data)?;   // Gamemode
-                read_var_int(&mut data)?;   // Ping
+                read_var_int(&mut data)?; // Gamemode
+                read_var_int(&mut data)?; // Ping
 
                 if read_bytes(&mut data, 1)? == [0x01] {
-                    read_string(&mut data)?;    // Display name (read if Has Display Name is)
+                    read_string(&mut data)?; // Display name (read if Has Display Name is)
                 }
 
                 players.insert(uuid, player_name);
-            },
+            }
 
             // Remove players
             4 => {
                 players.remove(&uuid);
-            },
+            }
 
             // Other actions do not affect player list
             _ => return Ok(()),
@@ -608,31 +616,86 @@ fn get_icon(status: &serde_json::Value, path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+// Extracts IP and PORT from a string with the following format: <ip_addr>:<port>
+// Default address and port are: 127.0.0.1 and 25565
+fn address(addr: &str) -> (&str, &str) {
+    let (host, port) = addr.split_once(':').unwrap_or((addr, "25565"));
+    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    (host, port)
+}
+
+// Prints server status and download server icon
+async fn show_status(addr: &str, sw: &mut SharedWriter) -> std::io::Result<()> {
+    let (ip, port) = address(addr);
+
+    match tokio::time::timeout(Duration::from_secs(5), status_request(ip, port)).await {
+        Ok(Ok(status)) => {
+            let img_path = "loaded_server_icon.png";
+            get_icon(&status, img_path)?;
+
+            writeln!(sw, "Version: {}", status["version"]["name"])?;
+            writeln!(
+                sw,
+                "Players: {}/{}",
+                status["players"]["online"], status["players"]["max"]
+            )?;
+
+            let motd = status["description"].clone();
+            let mut out: String = String::new();
+            render(&motd, &json!({}), &mut out);
+            writeln!(sw, "Description:\n{}", out)?;
+        }
+
+        Ok(Err(e)) => writeln!(sw, "status failed: {}", e)?,
+        Err(_) => writeln!(sw, "status request timed out")?,
+    }
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let ip = "mc.gamster.org";
-    let port = "25565";
-    let status = status_request(ip, port).await?;
+    let (mut rl, mut sw) = Readline::new(String::from(">> ")).map_err(std::io::Error::other)?;
+    rl.should_print_line_on(false, true);
+    writeln!(sw, "Welcome to mclient!")?;
+    writeln!(
+        sw,
+        "#status <host> : outputs server status and loads its icon as 'loaded_server_icon.png')"
+    )?;
+    writeln!(
+        sw,
+        "#connect <user> <host> : connect to a Minecraft server as 'user'"
+    )?;
+    writeln!(
+        sw,
+        "#list : prints currently online players (works while you are in the server only)"
+    )?;
+    writeln!(sw, "#disconnect : disconnect from the server")?;
+    writeln!(sw, "#quit : exits the client")?;
+    writeln!(sw, "<host> : <ip_addr>:<port>")?;
+    writeln!(sw, "<user> : <player_name>")?;
 
-    let img_path = "loaded_server_icon.png";
-    get_icon(&status, img_path)?;
+    while let Ok(ReadlineEvent::Line(line)) = rl.readline().await {
+        match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [] => {}
+            ["#status", rest @ ..] => {
+                show_status(rest.first().copied().unwrap_or(""), &mut sw).await?
+            }
+            ["#connect", user, rest @ ..] => {
+                match login(rest.first().copied().unwrap_or(""), user).await {
+                    Ok(conn) => match play(conn, &mut rl, &mut sw).await {
+                        Ok(true) => break,
+                        Ok(false) => writeln!(sw, "Disconnected")?,
+                        Err(e) => writeln!(sw, "Disconnected: {e}")?,
+                    },
+                    Err(e) => writeln!(sw, "connection failed {e}")?,
+                }
+            }
+            ["#quit"] => break,
+            _ => writeln!(sw, "Not connected or wrong command")?,
+        }
+    }
 
-    println!("Version: {}", status["version"]["name"]);
-    println!(
-        "Players: {}/{}",
-        status["players"]["online"], status["players"]["max"]
-    );
-
-    //print_chat(&status);
-    let motd = status["description"].clone();
-    let mut out: String = String::new();
-    render(&motd, &json!({}), &mut out);
-    //render(status["description"]?, &json!({}), &mut out);
-    println!("MOTD: \n{}", out);
-
-    let connection: Connection = login(ip, port, "gdasfsd").await?;
-
-    play(connection).await?;
-
+    rl.flush().map_err(std::io::Error::other)?;
     Ok(())
 }

@@ -251,6 +251,7 @@ async fn login(addr: &str, user: &str) -> std::io::Result<Connection> {
                 let value = read_var_int(&mut data)? as i32;
                 threshold = usize::try_from(value).ok(); // negative = off
             }
+            // Loginc succesful
             0x02 => return Ok(Connection { stream, threshold }),
             0x01 => {
                 return Err(Error::other(
@@ -562,7 +563,7 @@ async fn play(
         }
     });
 
-    writeln!(sw, "Entered play state!")?;
+    writeln!(sw, "\x1b[92;1mEntered play state!\x1b[0m")?;
 
     // Handle received packets and serverbound chat message input
     loop {
@@ -594,7 +595,7 @@ async fn play(
         }
     }
 
-    writeln!(sw, "Exited play state!")?;
+    writeln!(sw, "\x1b[91;1mExited play state!\x1b[0m")?;
     reader.abort();
     Ok(quit)
 }
@@ -702,23 +703,23 @@ async fn show_status(addr: &str, sw: &mut SharedWriter) -> std::io::Result<()> {
 async fn main() -> std::io::Result<()> {
     let (mut rl, mut sw) = Readline::new(String::from(">> ")).map_err(std::io::Error::other)?;
     rl.should_print_line_on(false, true);
-    writeln!(sw, "Welcome to mclient!")?;
+    writeln!(sw, " \x1b[93;1m* \x1b[38;2;127;255;0m--< Welcome to mclient! >-- \x1b[93m* \x1b[0m ")?;
     writeln!(
         sw,
-        "#status <host> : outputs server status and loads its icon as 'loaded_server_icon.png')"
+        "\x1b[93;1m#status \x1b[96m<host>\x1b[0m : outputs server status and loads its icon as 'loaded_server_icon.png')"
     )?;
     writeln!(
         sw,
-        "#connect <user> <host> : connect to a Minecraft server as 'user'"
+        "\x1b[93;1m#connect \x1b[96m<user> <host>\x1b[0m : connect to a Minecraft server as 'user'"
     )?;
     writeln!(
         sw,
-        "#list : prints currently online players (works while you are in the server only)"
+        "\x1b[93;1m#list\x1b[0m : prints currently online players (works while you are in the server only)"
     )?;
-    writeln!(sw, "#disconnect : disconnect from the server")?;
-    writeln!(sw, "#quit : exits the client")?;
-    writeln!(sw, "<host> : <ip_addr>:<port>")?;
-    writeln!(sw, "<user> : <player_name>")?;
+    writeln!(sw, "\x1b[93;1m#disconnect\x1b[0m : disconnect from the server")?;
+    writeln!(sw, "\x1b[93;1m#quit\x1b[0m : exits the client")?;
+    writeln!(sw, "\x1b[96;1m<host>\x1b[0m : <ip_addr>:<port>")?;
+    writeln!(sw, "\x1b[96;1m<user>\x1b[0m : <player_name>")?;
 
     while let Ok(ReadlineEvent::Line(line)) = rl.readline().await {
         match line.split_whitespace().collect::<Vec<_>>().as_slice() {
@@ -727,12 +728,16 @@ async fn main() -> std::io::Result<()> {
                 show_status(rest.first().copied().unwrap_or(""), &mut sw).await?
             }
             ["#connect", user, rest @ ..] => {
-                match login(rest.first().copied().unwrap_or(""), user).await {
-                    Ok(conn) => match play(conn, &mut rl, &mut sw).await {
-                        Ok(true) => break,
-                        Ok(false) => writeln!(sw, "Disconnected")?,
-                        Err(e) => writeln!(sw, "Disconnected: {e}")?,
-                    },
+                let addr = rest.first().copied().unwrap_or("");
+                writeln!(sw, "\x1b[94mConnecting as \x1b[96;1m{user}\x1b[0;94m to {addr} ...\x1b[0m")?;
+                match login(addr, user).await {
+                    Ok(conn) => {
+                        writeln!(sw, "\x1b[92mConnected as \x1b[96;1m{user}\x1b[0;92m to {addr}!\x1b[0m")?;
+                        match play(conn, &mut rl, &mut sw).await {
+                            Ok(true) => break,
+                            Ok(false) => writeln!(sw, "\x1b[91;1mDisconnected\x1b[0m")?,
+                            Err(e) => writeln!(sw, "\x1b[91;mDisconnected: {e}\x1b[0m")?,
+                    }},
                     Err(e) => writeln!(sw, "connection failed {e}")?,
                 }
             }

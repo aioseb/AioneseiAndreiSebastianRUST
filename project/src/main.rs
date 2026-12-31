@@ -31,10 +31,10 @@ struct Connection {
 
 // Writes into buffer a value as VarInt
 fn write_var_int(buf: &mut Vec<u8>, value: u32) {
-    let mut v: u32 = value as u32;
+    let mut v: u32 = value;
     while (v & !0x7F) != 0 {
         buf.push(((v & 0x7F) | 0x80) as u8);
-        v = v >> 7;
+        v >>= 7;
     }
     buf.push(v as u8);
 }
@@ -53,7 +53,7 @@ fn read_var_int(stream: &mut impl Read) -> std::io::Result<u32> {
         let mut b: [u8; 1] = [0u8];
         stream.read_exact(&mut b)?;
 
-        v = v | (((b[0] & 0x7F) as u32) << pos);
+        v |= ((b[0] & 0x7F) as u32) << pos;
 
         if (b[0] & 0x80) == 0 {
             return Ok(v);
@@ -71,7 +71,7 @@ async fn read_var_int_async(stream: &mut (impl AsyncReadExt + Unpin)) -> std::io
         let mut b: [u8; 1] = [0u8];
         stream.read_exact(&mut b).await?;
 
-        v = v | (((b[0] & 0x7F) as u32) << pos);
+        v |= ((b[0] & 0x7F) as u32) << pos;
 
         if (b[0] & 0x80) == 0 {
             return Ok(v);
@@ -236,7 +236,7 @@ async fn login(addr: &str, user: &str) -> std::io::Result<Connection> {
 
     // Send "Login Start" packet with the player Username
     let mut login_start_packet: Vec<u8> = vec![0x00];
-    write_string(&mut login_start_packet, &user);
+    write_string(&mut login_start_packet, user);
     send_packet(&mut stream, &login_start_packet, None).await?;
 
     // Receive (optional) "Set Compression" packet from server
@@ -284,7 +284,7 @@ async fn handle_packet(
         // Handle keep-alive packets
         // Send back to the server the received ID
         0x21 => {
-            let mut answer = vec![0x0F as u8];
+            let mut answer = vec![0x0F_u8];
             answer.extend_from_slice(data);
             send_packet(wr, &answer, threshold).await?;
         }
@@ -292,10 +292,10 @@ async fn handle_packet(
         // Client is disconnected by the server
         0x1A => {
             let reason = read_string(&mut data)?;
-                let value = serde_json::from_str(&reason)?;
-                let mut out = String::new();
-                render(&value, &json!({}), &mut out);
-                return Err(Error::other(format!("kicked:\n {out}")));
+            let value = serde_json::from_str(&reason)?;
+            let mut out = String::new();
+            render(&value, &json!({}), &mut out);
+            return Err(Error::other(format!("kicked:\n {out}")));
         }
 
         // Client receives and prints chat from server
@@ -435,17 +435,15 @@ fn fill(mut t: &str, args: &[String], style: &Value, out: &mut String) {
         if let Some(rest) = after.strip_prefix('s') {
             (index, t) = (next, rest);
             next += 1;
-        } 
-        else if let Some((Ok(n), rest)) = after.split_once("$s").map(|(n, r)| (n.parse::<usize>(), r)) {
+        } else if let Some((Ok(n), rest)) =
+            after.split_once("$s").map(|(n, r)| (n.parse::<usize>(), r))
+        {
             (index, t) = (n.saturating_sub(1), rest);
-        
-        } 
-        else if let Some(rest) = after.strip_prefix('%') {
+        } else if let Some(rest) = after.strip_prefix('%') {
             push_styled("%", style, out);
             t = rest;
-            continue;   // no argument for %%
-        }
-        else {
+            continue; // no argument for %%
+        } else {
             push_styled("%", style, out);
             t = after;
             continue;
@@ -468,7 +466,7 @@ fn render(value: &Value, parent: &Value, out: &mut String) {
     }
 
     match value {
-        Value::String(text) => push_styled(&text, &style, out),
+        Value::String(text) => push_styled(text, &style, out),
         Value::Array(values) => {
             // The first object in an array is the parent for the other elements in the array
             if let Some((first, rest)) = values.split_first() {
@@ -490,20 +488,20 @@ fn render(value: &Value, parent: &Value, out: &mut String) {
         Value::Object(map) => {
             if let Some(text) = map.get("text").and_then(Value::as_str) {
                 // Found chat text; add it
-                push_styled(&text, &style, out);
+                push_styled(text, &style, out);
             }
             if let Some(key) = map.get("translate").and_then(Value::as_str) {
                 // Extract translation from a JSON file
                 // (as of now only English US is supported)
                 let text = std::fs::read_to_string("languages/en_US.json").unwrap_or("".into());
                 let v: Value = serde_json::from_str(&text).unwrap_or("".into());
-                
+
                 // Extract args from the "with" field
                 let mut args = Vec::new();
                 if let Some(with) = map.get("with").and_then(Value::as_array) {
                     for a in with {
                         let mut s = String::new();
-                        render(&a, &style, &mut s);
+                        render(a, &style, &mut s);
                         args.push(s);
                     }
                 }
@@ -514,7 +512,7 @@ fn render(value: &Value, parent: &Value, out: &mut String) {
                     None => {
                         push_styled(&format!("[{key}] "), &style, out);
                         out.push_str(&args.join(" "));
-                    },
+                    }
                 }
             }
             if let Some(extra) = map.get("extra").and_then(Value::as_array) {
@@ -538,7 +536,7 @@ fn push_styled(text: &str, style: &Value, out: &mut String) {
 
     for key in &STYLES[1..] {
         if style[*key].as_bool() == Some(true) {
-            base.push_str(&style_to_ansi(*key));
+            base.push_str(&style_to_ansi(key));
         }
     }
 
@@ -548,11 +546,7 @@ fn push_styled(text: &str, style: &Value, out: &mut String) {
 }
 
 // Handles Play State between the client and the server asynchronously
-async fn play(
-    conn: Connection,
-    rl: &mut Readline,
-    sw: &mut SharedWriter,
-) -> std::io::Result<bool> {
+async fn play(conn: Connection, rl: &mut Readline, sw: &mut SharedWriter) -> std::io::Result<bool> {
     let Connection { stream, threshold } = conn;
     let (mut rd, mut wr) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(64);
@@ -695,7 +689,11 @@ async fn show_status(addr: &str, sw: &mut SharedWriter) -> std::io::Result<()> {
                 writeln!(sw, "\x1b[91mCould not save icon: {e}\x1b[0m")?;
             }
 
-            writeln!(sw, "Version: {}", status["version"]["name"].as_str().unwrap_or("Unknown"))?;
+            writeln!(
+                sw,
+                "Version: {}",
+                status["version"]["name"].as_str().unwrap_or("Unknown")
+            )?;
             writeln!(
                 sw,
                 "Players: {}/{}",
@@ -719,7 +717,10 @@ async fn show_status(addr: &str, sw: &mut SharedWriter) -> std::io::Result<()> {
 async fn main() -> std::io::Result<()> {
     let (mut rl, mut sw) = Readline::new(String::from(">> ")).map_err(std::io::Error::other)?;
     rl.should_print_line_on(false, true);
-    writeln!(sw, " \x1b[93;1m* \x1b[38;2;127;255;0m--< Welcome to mclient! >-- \x1b[93m* \x1b[0m ")?;
+    writeln!(
+        sw,
+        " \x1b[93;1m* \x1b[38;2;127;255;0m--< Welcome to mclient! >-- \x1b[93m* \x1b[0m "
+    )?;
     writeln!(
         sw,
         "\x1b[93;1m#status \x1b[96m[host]\x1b[0m : outputs server status and loads its icon as 'loaded_server_icon.png'"
@@ -732,9 +733,15 @@ async fn main() -> std::io::Result<()> {
         sw,
         "\x1b[93;1m#list\x1b[0m : prints currently online players (works while you are in the server only)"
     )?;
-    writeln!(sw, "\x1b[93;1m#disconnect\x1b[0m : disconnect from the server")?;
+    writeln!(
+        sw,
+        "\x1b[93;1m#disconnect\x1b[0m : disconnect from the server"
+    )?;
     writeln!(sw, "\x1b[93;1m#quit\x1b[0m : exits the client")?;
-    writeln!(sw, "\x1b[96;1m[host]\x1b[0m : <ip_addr>:<port> (default is 127.0.0.1:25565)")?;
+    writeln!(
+        sw,
+        "\x1b[96;1m[host]\x1b[0m : <ip_addr>:<port> (default is 127.0.0.1:25565)"
+    )?;
     writeln!(sw, "\x1b[96;1m<user>\x1b[0m : <player_name>")?;
 
     // Chat begin
@@ -747,11 +754,17 @@ async fn main() -> std::io::Result<()> {
             ["#connect", user, rest @ ..] => {
                 let addr = rest.first().copied().unwrap_or("");
                 let (ip, port) = address(addr);
-                writeln!(sw, "\x1b[94mConnecting as \x1b[96;1m{user}\x1b[0;94m to {ip}:{port} ...\x1b[0m")?;
+                writeln!(
+                    sw,
+                    "\x1b[94mConnecting as \x1b[96;1m{user}\x1b[0;94m to {ip}:{port} ...\x1b[0m"
+                )?;
 
                 match tokio::time::timeout(Duration::from_secs(10), login(addr, user)).await {
                     Ok(Ok(conn)) => {
-                        writeln!(sw, "\x1b[92mConnected as \x1b[96;1m{user}\x1b[0;92m to {ip}:{port}!\x1b[0m")?;
+                        writeln!(
+                            sw,
+                            "\x1b[92mConnected as \x1b[96;1m{user}\x1b[0;92m to {ip}:{port}!\x1b[0m"
+                        )?;
                         match play(conn, &mut rl, &mut sw).await {
                             Ok(true) => break,
                             Ok(false) => writeln!(sw, "\x1b[91;1mDisconnected\x1b[0m")?,

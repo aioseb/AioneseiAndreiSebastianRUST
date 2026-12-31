@@ -1,0 +1,1 @@
+tellraw @a {"text":"\u00a76\u00a7l\u00a7ogold-bold-italic \u00a7cred-plain \u00a7lred-bold \u00a7rreset \u00a7l\u00a76gold-not-bold"}

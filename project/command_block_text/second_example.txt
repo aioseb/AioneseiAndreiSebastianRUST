@@ -1,0 +1,1 @@
+tellraw @a {"text":"\u00a700 \u00a711 \u00a722 \u00a733 \u00a744 \u00a755 \u00a766 \u00a777 \u00a788 \u00a799 \u00a7aa \u00a7bb \u00a7cc \u00a7dd \u00a7ee \u00a7ff"}

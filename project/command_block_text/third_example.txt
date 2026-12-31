@@ -1,0 +1,1 @@
+tellraw @a {"text":"\u00a7kobf\u00a7r \u00a7lbold\u00a7r \u00a7mstrike\u00a7r \u00a7nunder\u00a7r \u00a7oitalic"}

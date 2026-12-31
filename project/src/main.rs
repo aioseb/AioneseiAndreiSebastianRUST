@@ -258,8 +258,11 @@ async fn login(addr: &str, user: &str) -> std::io::Result<Connection> {
                 ));
             }
             0x00 => {
-                let reason = String::from_utf8_lossy(data);
-                return Err(Error::other(format!("kicked: {reason}")));
+                let reason = read_string(&mut data)?;
+                let value = serde_json::from_str(&reason)?;
+                let mut out = String::new();
+                render(&value, &json!({}), &mut out);
+                return Err(Error::other(format!("kicked:\n {out}")));
             }
             id => return Err(Error::other(format!("unexpected packet {id:#04x}"))),
         }
@@ -288,7 +291,10 @@ async fn handle_packet(
         // Client is disconnected by the server
         0x1A => {
             let reason = read_string(&mut data)?;
-            return Err(Error::other(format!("kicked: {reason}")));
+                let value = serde_json::from_str(&reason)?;
+                let mut out = String::new();
+                render(&value, &json!({}), &mut out);
+                return Err(Error::other(format!("kicked:\n {out}")));
         }
 
         // Client receives and prints chat from server
@@ -419,6 +425,29 @@ fn legacy_to_ansi(text: &str, base: &str) -> String {
     out
 }
 
+// Handles %s and %N$s
+fn fill(mut t: &str, args: &[String], style: &Value, out: &mut String) {
+    let mut next = 0;
+    while let Some((before, after)) = t.split_once('%') {
+        push_styled(before, style, out);
+        let index;
+        if let Some(rest) = after.strip_prefix('s') {
+            (index, t) = (next, rest);
+            next += 1;
+        } else if let Some((Ok(n), rest)) = after.split_once("$s").map(|(n, r)| (n.parse::<usize>(), r)) {
+            (index, t) = (n.saturating_sub(1), rest);
+        } else {
+            push_styled("%", style, out);
+            t = after;
+            continue;
+        }
+        if let Some(arg) = args.get(index) {
+            out.push_str(arg);
+        }
+    }
+    push_styled(t, style, out);
+}
+
 // Renders received JSON and outputs text in ANSI format
 // Supports legacy code format and modern JSON format at the same time
 fn render(value: &Value, parent: &Value, out: &mut String) {
@@ -454,13 +483,29 @@ fn render(value: &Value, parent: &Value, out: &mut String) {
                 // Found chat text; add it
                 push_styled(&text, &style, out);
             }
-            if let Some(translation) = map.get("translate").and_then(Value::as_str) {
-                push_styled(&format!("[{translation}]"), &style, out);
-                if let Some(args) = map.get("with").and_then(Value::as_array) {
-                    for arg in args {
-                        out.push(' ');
-                        render(arg, &style, out);
+            if let Some(key) = map.get("translate").and_then(Value::as_str) {
+                // Extract translation from a JSON file
+                // (as of now only English US is supported)
+                let text = std::fs::read_to_string("languages/en_US.json").unwrap_or("".into());
+                let v: Value = serde_json::from_str(&text).unwrap_or("".into());
+                
+                // Extract args from the "with" field
+                let mut args = Vec::new();
+                if let Some(with) = map.get("with").and_then(Value::as_array) {
+                    for a in with {
+                        let mut s = String::new();
+                        render(&a, &style, &mut s);
+                        args.push(s);
                     }
+                }
+
+                // Translate given key; otherwise print the key explicitly
+                match v.get(key) {
+                    Some(t) => fill(&t.to_string().trim_matches('\"'), &args, &style, out),
+                    None => {
+                        push_styled(&format!("[{key}] "), &style, out);
+                        out.push_str(&args.join(" "));
+                    },
                 }
             }
             if let Some(extra) = map.get("extra").and_then(Value::as_array) {

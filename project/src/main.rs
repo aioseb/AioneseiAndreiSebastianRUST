@@ -3,6 +3,7 @@ use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use rustyline_async::{Readline, ReadlineEvent, SharedWriter};
 use serde_json::{Value, json};
 use std::io::{Error, ErrorKind, Read, Write};
+use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedWriteHalf;
@@ -269,6 +270,7 @@ async fn handle_packet(
     wr: &mut OwnedWriteHalf,
     threshold: Option<usize>,
     sw: &mut SharedWriter,
+    players: &mut HashMap<[u8; 16], String>,        
 ) -> std::io::Result<()> {
     let mut data = payload.as_slice();
 
@@ -296,6 +298,8 @@ async fn handle_packet(
             sw.write_all(out.as_bytes())?;
         }
 
+        // Client receives a Player Info packet
+        0x36 => handle_player_info(data, players)?,
         _ => {}
     }
 
@@ -498,6 +502,8 @@ async fn play(conn: Connection) -> std::io::Result<()> {
     let (mut rl, mut sw) = Readline::new(String::from(">> ")).map_err(std::io::Error::other)?;
     rl.should_print_line_on(false, true);
 
+    let mut players = HashMap::<[u8; 16], String>::new();
+
     // Create another Task that receives packets from the server (so it is cancel-safe)
     tokio::spawn(async move {
         loop {
@@ -514,14 +520,24 @@ async fn play(conn: Connection) -> std::io::Result<()> {
     loop {
         tokio::select! {
             packet = rx.recv() => match packet {
-                Some(p) => handle_packet(p?, &mut wr, threshold, &mut sw).await?,
+                Some(p) => handle_packet(p?, &mut wr, threshold, &mut sw, &mut players).await?,
                 None => return Ok(()),
             },
             event = rl.readline() => match event {
                 Ok(ReadlineEvent::Line(line)) => {
-                    let mut payload: Vec<u8> = vec![0x03];
-                    write_string(&mut payload, line.as_str());
-                    send_packet(&mut wr, &payload, threshold).await?;
+                    // First check for a recognized command
+                    // If it is not a command, then type the message out as-is in the chat
+                    match line.as_str() {
+                        "#list" => {
+                            let names: Vec<&str> = players.values().map(String::as_str).collect();
+                            writeln!(sw, "Online ({}): {}", names.len(), names.join(", "))?;
+                        }
+                        _ => {
+                            let mut payload: Vec<u8> = vec![0x03];
+                            write_string(&mut payload, line.as_str());
+                            send_packet(&mut wr, &payload, threshold).await?;
+                        }
+                    }
                 }
                 _ => break, // Eof, Interrupt (Ctrl + C) or error
             }
@@ -530,6 +546,53 @@ async fn play(conn: Connection) -> std::io::Result<()> {
 
     drop(rl);
     println!("Exited play state!");
+    Ok(())
+}
+
+// Adds/Removes currently online players from a list
+fn handle_player_info(mut data: &[u8], players: &mut HashMap<[u8; 16], String>) -> std::io::Result<()> {
+    let action = read_var_int(&mut data)?;
+    let player_count = read_var_int(&mut data)?;
+
+    for _ in 0..player_count {
+        let mut uuid = [0u8; 16];
+        Read::read_exact(&mut data, &mut uuid)?;    // UUID
+
+        match action {
+            // Add players
+            0 => {
+                let player_name = read_string(&mut data)?;  // Name
+
+                let prop_count = read_var_int(&mut data)?;  // Number of properties (Skin)  
+                for _ in 0..prop_count {
+                    read_string(&mut data)?;    // Name
+                    read_string(&mut data)?;    // Value
+
+                    if read_bytes(&mut data, 1)? == [0x01] {
+                        read_string(&mut data)?;    // Signature (read if Is Signed is true)
+                    }
+                }
+
+                read_var_int(&mut data)?;   // Gamemode
+                read_var_int(&mut data)?;   // Ping
+
+                if read_bytes(&mut data, 1)? == [0x01] {
+                    read_string(&mut data)?;    // Display name (read if Has Display Name is)
+                }
+
+                players.insert(uuid, player_name);
+            },
+
+            // Remove players
+            4 => {
+                players.remove(&uuid);
+            },
+
+            // Other actions do not affect player list
+            _ => return Ok(()),
+        }
+    }
+
     Ok(())
 }
 
